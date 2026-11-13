@@ -488,6 +488,17 @@
     - name: Route DHCP replies out the provisioning NIC
       when: dhcp_reply_route_enabled
       block:
+        # A networkd restart, say from unattended upgrades, drops routes and rules it did
+        # not create, so these oneshots and lab-dpf-routes would silently vanish.
+        - name: Keep foreign routes across networkd restarts
+          ansible.builtin.copy:
+            dest: /etc/systemd/networkd.conf.d/50-lab-foreign-routes.conf
+            mode: "0644"
+            content: |
+              [Network]
+              ManageForeignRoutes=no
+              ManageForeignRoutingPolicyRules=no
+
         - name: Install the DHCP reply routing script
           ansible.builtin.copy:
             dest: /usr/local/sbin/lab-dhcp-reply-route
