@@ -3,6 +3,9 @@
 #! DPF_REMOTE_PREFIXES and REMOTE_GW_LAN_ADDR in lab/dpf.env.
 dpf:
   site_fabric_prefixes: ["10.42.91.0/24"]
+  #! Tenant addresses for instances on the DPU hosts, also in DPF_FABRIC_PREFIXES.
+  tenant:
+    prefix: 10.42.93.0/24
   networks:
   #! Remote BMCs and DPU OOB, DHCP relayed by the remote GW whose LAN address is the gateway.
   - name: remote_underlay

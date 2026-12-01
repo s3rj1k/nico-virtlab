@@ -98,6 +98,7 @@ DPU_HOSTS_FILE=expected-machines.json ../lab/scripts/register-dpu.sh  # or NICo 
 | DPU ports | GW NIC to VXLAN `4200+N` over wg0 to worker `brdpuN` | per deployment |
 | sonic-vs | `Ethernet(4N)` on `brdpuN`, AS 65100, mgmt `192.168.123.10` | lab choice |
 | ToR uplink | worker `brtor` `10.42.74.0/31`, sonic-vs next port `10.42.74.1` | lab choice |
+| Tenant prefix | `dpf.tenant.prefix` in `values.local.yaml`, also in `DPF_FABRIC_PREFIXES` and `DPF_TENANT_PREFIXES` | per deployment |
 
 HBN on the DPUs accepts only a default route from the underlay, so sonic-vs originates one
 and routes the provisioning network to the worker over `brtor`. The worker routes the
@@ -113,6 +114,25 @@ dropped, so only lone segments pass. Linux TCP still crawls through, but host UE
 stalls at a few percent. `sonic.yaml` installs `lab-gro-off` in the guest (the image has no
 ethtool) to turn GRO off at every boot. Check it with per-hop captures if host boot stalls. The sonic-vs login
 is the image default (`admin`/`YourPaSsWoRd`), reachable from the worker only.
+
+### Instances on DPU hosts
+
+With `dpf.tenant.prefix` set, the site config seeds the FNN VPC `dpf_tenant_vpc` on the
+`INTERNAL` routing profile and the L3VNI `dpf.tenant.vni`. sonic-vs is its EVPN gateway.
+Its `Vrf-tenant` shares that L3VNI, imports the route target tenants tag their routes with
+and exports a type-5 default with the one they import, so tenant traffic stays VXLAN to the
+DPU and off its punt path. `DPF_TENANT_PREFIXES` are routed from the default VRF into
+`Vrf-tenant`, and its default leaks back to the worker. FNN null routes cover only the dpf
+prefixes, so tenants still reach PXE on the provisioning network. Internet traffic goes
+sonic-vs, then the worker (two `/1` routes there), NATed out its uplink. The `SONIC_EVPN_*`
+variables of `sonic.yaml` follow a site with another VNI or other route targets.
+
+```bash
+../lab/scripts/provision-instance.sh   # NICO_LAB_FLAVOR=dpf, picks a Ready host with a DPU
+```
+
+It creates the VPC prefix once, allocates from it, and picks the Debian image for the host
+CPU from discovery (`OS_IMAGE_ARCH` overrides).
 
 ### Remote site box
 

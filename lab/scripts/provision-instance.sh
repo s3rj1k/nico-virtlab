@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Provisions a dpuless machine. Registers the OS image, reuses the live instance or
-# allocates one onto the flat VPC, then reboots with custom pxe to image the disk.
-# Rerunning only reimages. Recycling or reenrolling a machine is register.sh.
+# Provisions a lab host. Registers the OS image, reuses the live instance or allocates
+# one, then reboots with custom pxe to image the disk. Sushy hosts go onto the flat VPC,
+# dpf hosts onto a prefix of the tenant VPC behind their DPU.
+# Rerunning only reimages. Recycling or reenrolling a machine is register.sh/register-dpu.sh.
 set -euo pipefail
 
 LAB_ENV="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lab.env"
@@ -16,16 +17,72 @@ NS=nico-system
 API_PORT=1079
 API_DEPLOY=deploy/nico-api
 
+admin() {
+  # admin cli reads API_URL / ROOT_CA_PATH / CLIENT_CERT_PATH / CLIENT_KEY_PATH.
+  kubectl -n "$NS" exec -i "$API_DEPLOY" -- env \
+    API_URL="https://nico-api.${NS}.svc.cluster.local:${API_PORT}" \
+    ROOT_CA_PATH=/var/run/secrets/forge-roots/ca.crt \
+    CLIENT_CERT_PATH=/var/run/secrets/spiffe.io/tls.crt \
+    CLIENT_KEY_PATH=/var/run/secrets/spiffe.io/tls.key \
+    /opt/carbide/nico-admin-cli "$@"
+}
+
+jqa() { # admin cli json through a jq filter, empty on any failure
+  admin -f json "${@:2}" 2>/dev/null | jq -r "$1" 2>/dev/null || true
+}
+
 # Ack string for cloud unsafe ops.
 CLOUD_UNSAFE_OP="${CLOUD_UNSAFE_OP:-devenv}"
 
 # pin a machine, empty means first Ready one
 MACHINE_ID="${MACHINE_ID:-}"
 TENANT_ORG="${TENANT_ORG:-devenv_test_org}"
+FLAVOR="${NICO_LAB_FLAVOR:-sushy}"
 # Flat VPC to allocate into, created by register.sh. The API assigns its id, so it
 # is resolved by name below and an empty FLAT_VPC_ID means resolve FLAT_VPC_NAME.
 FLAT_VPC_NAME="${FLAT_VPC_NAME:-devenv_flat_vpc}"
 FLAT_VPC_ID="${FLAT_VPC_ID:-}"
+# dpf only. The tenant VPC comes from the site config, its prefix is created here once.
+TENANT_VPC_NAME="${TENANT_VPC_NAME:-dpf_tenant_vpc}"
+TENANT_PREFIX="${TENANT_PREFIX:-$(yq '.dpf.tenant.prefix // ""' \
+  "$(dirname "$LAB_ENV")/../patches/values.local.yaml" 2>/dev/null || true)}"
+
+flavor_hosts() { # hosts of this flavour, dpf ones have DPUs attached, machine_type 2 is HOST
+  local want='== 0'
+  [[ "$FLAVOR" == dpf ]] && want='> 0'
+  jqa ".machines[] | select(.machine_type == 2 and
+    ((.status.associated_dpu_machine_ids // []) | length) $want) | .id" machine show
+}
+
+flavor_instance() { # first live instance on a host of this flavour, as "id machine"
+  local hosts
+  hosts=$(flavor_hosts)
+  jqa '.instances[] | "\(.id) \(.machine_id)"' instance show |
+    while read -r id m; do grep -qxF "$m" <<<"$hosts" && { echo "$id $m"; break; }; done || true
+}
+
+free_ready_host() { # first Ready host of this flavour no live instance claims
+  local claimed m
+  claimed=$(jqa '.instances[].machine_id' instance show)
+  for m in $(flavor_hosts); do
+    [[ "$(machine_state "$m")" == "ready" ]] || continue
+    grep -qxF "$m" <<<"$claimed" || { echo "$m"; return; }
+  done
+}
+
+machine_state() { # composite state as the api reports it, e.g. assigned/ready
+  jqa ".machines[] | select(.id == \"$1\") | .state | ascii_downcase" machine show
+}
+
+# The image follows the host CPU as discovery reported it, so pick the host first.
+if [[ -z "${OS_IMAGE_ARCH:-}" ]]; then
+  probe="${MACHINE_ID:-$(flavor_instance | cut -d' ' -f2)}"
+  probe="${probe:-$(free_ready_host)}"
+  case "$(jqa ".machines[] | select(.id == \"$probe\") | .status.discovery_info.machine_type" machine show)" in
+    aarch64) OS_IMAGE_ARCH=arm64 ;;
+    *) OS_IMAGE_ARCH=amd64 ;;
+  esac
+fi
 # used only when OS_IMAGE_URL is empty, no double quotes
 IPXE_SCRIPT="${IPXE_SCRIPT:-chain --autofree https://boot.netboot.xyz}"
 # Debian generic, not genericcloud, and debian only. An ubuntu cloud image ships a
@@ -33,7 +90,7 @@ IPXE_SCRIPT="${IPXE_SCRIPT:-chain --autofree https://boot.netboot.xyz}"
 OS_IMAGE_BUILD="${OS_IMAGE_BUILD:-20260810-2566}"
 # Dated build, never latest. Upstream rebuilds latest in place, which moves the digest
 # and the root fs uuid out from under an already registered os_image, both silently.
-OS_IMAGE_URL="${OS_IMAGE_URL-https://cloud.debian.org/images/cloud/trixie/${OS_IMAGE_BUILD}/debian-13-generic-amd64-${OS_IMAGE_BUILD}.qcow2}"
+OS_IMAGE_URL="${OS_IMAGE_URL-https://cloud.debian.org/images/cloud/trixie/${OS_IMAGE_BUILD}/debian-13-generic-${OS_IMAGE_ARCH}-${OS_IMAGE_BUILD}.qcow2}"
 # digest, empty reads SHA512SUMS next to the url
 OS_IMAGE_SHA="${OS_IMAGE_SHA:-}"
 # preregistered os_image uuid, derived from url when empty
@@ -42,7 +99,7 @@ OS_IMAGE_ID="${OS_IMAGE_ID:-}"
 # skips the seed when that resolves to nothing. A run probes the image and overrides.
 OS_IMAGE_ROOTFS_UUID="${OS_IMAGE_ROOTFS_UUID-6d1bd696-738f-4565-8c0c-b1b51bc7c3d7}"
 # The sushy VM boots a single virtio disk, and the imager only autodetects
-# nvme0n1/sda, so pin it rather than relying on find_bootdisk.
+# nvme0n1/sda, so pin it. Other hosts pass their own, empty leaves it to the imager.
 OS_IMAGE_BOOT_DISK="${OS_IMAGE_BOOT_DISK-/dev/vda}"
 # The image ships no sshd host keys and cc_ssh does not always generate them, so
 # bootcmd does it early and idempotently before sshd starts.
@@ -84,7 +141,7 @@ USER_DATA="${USER_DATA-$DEFAULT_USER_DATA}"
 READY_TIMEOUT="${READY_TIMEOUT:-900}"
 # Covers imaging plus the reboots after it.
 PROVISION_TIMEOUT="${PROVISION_TIMEOUT:-1800}"
-# How long the host gets to start the install, it has to POST and netboot first.
+# How long the host gets to reach the install boot, after the reboot, its DPUs and netboot.
 LEAVE_TIMEOUT="${LEAVE_TIMEOUT:-600}"
 # How long a freshly allocated machine gets to settle into assigned/ready.
 SETTLE_TIMEOUT="${SETTLE_TIMEOUT:-600}"
@@ -111,23 +168,6 @@ if [[ -z "${OS_JSON:-}" ]]; then
   fi
 fi
 
-admin() {
-  # admin cli reads API_URL / ROOT_CA_PATH / CLIENT_CERT_PATH / CLIENT_KEY_PATH.
-  kubectl -n "$NS" exec -i "$API_DEPLOY" -- env \
-    API_URL="https://nico-api.${NS}.svc.cluster.local:${API_PORT}" \
-    ROOT_CA_PATH=/var/run/secrets/forge-roots/ca.crt \
-    CLIENT_CERT_PATH=/var/run/secrets/spiffe.io/tls.crt \
-    CLIENT_KEY_PATH=/var/run/secrets/spiffe.io/tls.key \
-    /opt/carbide/nico-admin-cli "$@"
-}
-
-jqa() { # admin cli json through a jq filter, empty on any failure
-  admin -f json "${@:2}" 2>/dev/null | jq -r "$1" 2>/dev/null || true
-}
-
-machine_state() { # composite state as the api reports it, e.g. assigned/ready
-  jqa ".machines[] | select(.id == \"$1\") | .state | ascii_downcase" machine show
-}
 
 image_rootfs_uuid() {
   # Prints the ext4 root uuid of a remote qcow2, empty when it cannot be read. The
@@ -178,7 +218,7 @@ if [[ -n "$MACHINE_ID" ]]; then
 else
   # Not read from a process substitution, an empty list gives it EOF, which returns
   # non zero and set -e then kills the script with no output at all.
-  pair=$(jqa '.instances[] | "\(.id) \(.machine_id)"' instance show | head -1)
+  pair=$(flavor_instance)
   if [[ -n "$pair" ]]; then
     read -r INSTANCE_ID MACHINE_ID <<<"$pair"
   fi
@@ -251,14 +291,10 @@ for ((t = 0; t < READY_TIMEOUT; t += 10)); do
   if [[ -n "$MACHINE_ID" ]]; then
     [[ "$(machine_state "$MACHINE_ID")" == "ready" ]] && FOUND="$MACHINE_ID"
   else
-    # Any Ready machine that no live instance already claims.
-    claimed=$(jqa '.instances[].machine_id' instance show)
-    for cand in $(jqa '.machines[] | select(.state == "Ready") | .id' machine show); do
-      grep -qxF "$cand" <<<"$claimed" || { FOUND="$cand"; break; }
-    done
+    FOUND=$(free_ready_host)
   fi
   [[ -n "$FOUND" ]] && break
-  st_now=$(jqa '.machines[0].state' machine show)
+  st_now=$(jqa ".machines[] | select(.id == \"${MACHINE_ID:-$(flavor_hosts | head -1)}\") | .state" machine show)
   if [[ -n "$st_now" && "$st_now" != "${prev_st:-}" ]]; then
     echo "  state: $st_now"
     prev_st="$st_now"
@@ -274,22 +310,52 @@ fi
 MACHINE_ID="$FOUND"
 echo "  machine $MACHINE_ID is Ready"
 
-# The VPC id is API-assigned (register.sh created it), so resolve it by name.
-if [[ -z "$FLAT_VPC_ID" ]]; then
-  FLAT_VPC_ID=$(admin -f json vpc show --name "$FLAT_VPC_NAME" 2>/dev/null |
-    jq -r '(.vpcs // [])[0].id | (.value? // .) // empty')
-fi
-[[ -n "$FLAT_VPC_ID" ]] || {
-  echo "ERROR: no ${FLAT_VPC_NAME} VPC found; run register.sh first." >&2
-  exit 1
+vpc_id() { # VPC ids are API-assigned, so resolve them by name
+  admin -f json vpc show --name "$1" 2>/dev/null | jq -r '(.vpcs // [])[0].id | (.value? // .) // empty'
 }
 
-echo "[4/4] allocating zero-DPU instance '${BMH_NAME}_0' (flat_vpc=$FLAT_VPC_ID, os=${OS_IMAGE_ID:-inline-ipxe})..."
-# Allocates onto the flat VPC with auto networking (the dpuless HostInband
-# path). The instance is named "${BMH_NAME}_0" and the org comes from the VPC.
+if [[ "$FLAVOR" == dpf ]]; then
+  # The VPC is seeded from the site config, the prefix the hosts draw from is made here.
+  TENANT_VPC_ID=$(vpc_id "$TENANT_VPC_NAME")
+  [[ -n "$TENANT_VPC_ID" ]] || {
+    echo "ERROR: no ${TENANT_VPC_NAME} VPC, set dpf.tenant.prefix in values.local.yaml and rerun setup.sh." >&2
+    exit 1
+  }
+  [[ -n "$TENANT_PREFIX" ]] || {
+    echo "ERROR: TENANT_PREFIX empty and no dpf.tenant.prefix in values.local.yaml." >&2
+    exit 1
+  }
+  vpfx() {
+    jqa "(.vpc_prefixes? // .)[] | select(((.config.vpc_id // .vpc_id) | (.value? // .)) == \"$TENANT_VPC_ID\")
+      | select((.config.prefix // .prefix) == \"$TENANT_PREFIX\") | (.id | (.value? // .))" vpc-prefix show | head -1
+  }
+  VPC_PREFIX_ID=$(vpfx)
+  if [[ -z "$VPC_PREFIX_ID" ]]; then
+    admin vpc-prefix create --vpc-id "$TENANT_VPC_ID" --prefix "$TENANT_PREFIX" --name "${TENANT_VPC_NAME}_hosts" >/dev/null
+    VPC_PREFIX_ID=$(vpfx)
+  fi
+  [[ -n "$VPC_PREFIX_ID" ]] || {
+    echo "ERROR: could not create or find VPC prefix $TENANT_PREFIX in ${TENANT_VPC_NAME}." >&2
+    exit 1
+  }
+  NET_ARGS=(--vpc-prefix-id "$VPC_PREFIX_ID" --tenant-org "$TENANT_ORG")
+  NET_DESC="vpc_prefix=$VPC_PREFIX_ID ($TENANT_PREFIX)"
+else
+  [[ -n "$FLAT_VPC_ID" ]] || FLAT_VPC_ID=$(vpc_id "$FLAT_VPC_NAME")
+  [[ -n "$FLAT_VPC_ID" ]] || {
+    echo "ERROR: no ${FLAT_VPC_NAME} VPC found; run register.sh first." >&2
+    exit 1
+  }
+  # Auto networking onto the flat VPC, the dpuless HostInband path.
+  NET_ARGS=(--flat-vpc-id "$FLAT_VPC_ID")
+  NET_DESC="flat_vpc=$FLAT_VPC_ID"
+fi
+
+echo "[4/4] allocating instance '${BMH_NAME}_0' ($NET_DESC, os=${OS_IMAGE_ID:-inline-ipxe})..."
+# The instance is named "${BMH_NAME}_0". A flat VPC brings its org, a VPC prefix does not.
 alloc_out=$(admin --cloud-unsafe-op "$CLOUD_UNSAFE_OP" instance allocate \
   --machine-id "$MACHINE_ID" \
-  --flat-vpc-id "$FLAT_VPC_ID" \
+  "${NET_ARGS[@]}" \
   --prefix-name "$BMH_NAME" \
   --os "$OS_JSON" 2>&1) || true
 printf '%s\n' "$alloc_out"
@@ -389,45 +455,54 @@ if [[ -n "$USER_DATA" ]]; then
   kubectl -n "$NS" exec "$API_DEPLOY" -- rm -f "$UD_PATH" >/dev/null 2>&1 || true
 fi
 
+REQUESTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 echo "requesting custom-pxe reboot to run the OS install..."
 admin --cloud-unsafe-op "$CLOUD_UNSAFE_OP" instance reboot \
   --instance "$INSTANCE_ID" --custom-pxe
 
-# On a rerun the machine is already assigned/ready, so waiting for that state alone
-# matches on the first poll. Wait for it to leave first, that is the install starting.
-echo "waiting for the host to leave assigned/ready (install starting)..."
-for ((t = 0; t < LEAVE_TIMEOUT; t += 10)); do
-  [[ "$(machine_state "$MACHINE_ID")" != "assigned/ready" ]] && break
-  sleep 10
-done
-if [[ "$(machine_state "$MACHINE_ID")" == "assigned/ready" ]]; then
-  echo "ERROR: host never left assigned/ready within ${LEAVE_TIMEOUT}s, the install did not start." >&2
-  echo "NICo is likely serving exit instructions; check the pxe log for a qcow-imager fetch:" >&2
+pxe_ready_boots() { # PXE requests NICo answered for this host at assigned/ready since the request
+  kubectl -n "$NS" logs "$API_DEPLOY" --since-time="$REQUESTED_AT" 2>/dev/null |
+    grep -F "Found existing machine for pxe instructions" | grep -F "machine_id=$MACHINE_ID" |
+    grep -c "machine_state=Assigned/Ready" || true
+}
+
+# The state alone cannot tell, the host is assigned/ready before and after, and a DPU
+# host passes through more states first. The first PXE boot at assigned/ready gets the
+# imager, the next one is told to boot the freshly written disk.
+wait_boots() { # wait_boots N TIMEOUT
+  local want="$1" limit="$2" t state prev=""
+  for ((t = 0; t < limit; t += 10)); do
+    state=$(machine_state "$MACHINE_ID" || true)
+    if [[ -n "$state" && "$state" != "$prev" ]]; then
+      echo "  state: $state"
+      prev="$state"
+    fi
+    (($(pxe_ready_boots) >= want)) && [[ "$state" == "assigned/ready" ]] && return 0
+    sleep 10
+  done
+  return 1
+}
+
+echo "waiting up to ${LEAVE_TIMEOUT}s for the install boot..."
+[[ "$FLAVOR" == dpf ]] || echo "  (watch the boot live: ssh $(id -un)@${BMC_IP} sudo virsh console ${BMC_REDFISH_ID})"
+wait_boots 1 "$LEAVE_TIMEOUT" || {
+  echo "ERROR: the host did not PXE boot at assigned/ready within ${LEAVE_TIMEOUT}s, the install did not start." >&2
+  echo "Check the pxe log for a qcow-imager fetch:" >&2
   echo "  kubectl -n $NS logs deploy/nico-pxe --since=10m | grep qcow-imager" >&2
   exit 1
-fi
-
-echo "waiting up to ${PROVISION_TIMEOUT}s for assigned/ready (Redfish power-cycle + iPXE boot)..."
-echo "  (watch the boot live: ssh $(id -un)@${BMC_IP} sudo virsh console ${BMC_REDFISH_ID})"
-prev=""
-state=""
-for ((t = 0; t < PROVISION_TIMEOUT; t += 10)); do
-  state=$(machine_state "$MACHINE_ID" || true)
-  if [[ -n "$state" && "$state" != "$prev" ]]; then
-    echo "  state: $state"
-    prev="$state"
-  fi
-  [[ "$state" == "assigned/ready" ]] && break
-  sleep 10
-done
-if [[ "$state" != "assigned/ready" ]]; then
-  echo "ERROR: machine did not reach assigned/ready within ${PROVISION_TIMEOUT}s (last: ${state:-unknown})." >&2
+}
+echo "waiting up to ${PROVISION_TIMEOUT}s for the host to image the disk and boot it..."
+wait_boots 2 "$PROVISION_TIMEOUT" || {
+  echo "ERROR: the host did not come back from imaging within ${PROVISION_TIMEOUT}s." >&2
   echo "Debug:" >&2
   echo "  kubectl -n $NS logs $API_DEPLOY --since=10m | grep -iE 'instance|power|ipxe|libredfish'" >&2
   exit 1
-fi
+}
 
-ADDRESSES=$(jqa ".machines[] | select(.id == \"$MACHINE_ID\") | (.status.interfaces // .interfaces // [])[] | select(.is_bmc == false) | .address[]?" machine show | paste -sd, -)
+# Sushy hosts are local VMs, dpf ones have a real BMC console.
+CONSOLE_HINT="ssh $(id -un)@${BMC_IP:-} sudo virsh console ${BMC_REDFISH_ID:-}"
+[[ "$FLAVOR" == dpf ]] && CONSOLE_HINT="the host BMC serial console"
+ADDRESSES=$(jqa ".instances[] | select(.id == \"$INSTANCE_ID\") | .status.network.interfaces[]?.addresses[]?" instance show | paste -sd, -)
 
 cat <<EOF
 
@@ -442,6 +517,6 @@ Inspect / follow up:
   $(basename "$0"): rerun to reimage the same instance
   register.sh:  reenroll the machine from scratch
   nico-admin-cli:  instance show $INSTANCE_ID
-  console:    ssh $(id -un)@${BMC_IP} sudo virsh console ${BMC_REDFISH_ID}
+  console:    ${CONSOLE_HINT}
   api logs:   kubectl -n $NS logs $API_DEPLOY --since=5m | grep -iE 'instance|power|ipxe|libredfish'
 EOF

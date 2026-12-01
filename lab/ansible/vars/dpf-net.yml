@@ -32,8 +32,10 @@ dpf_tor_sonic_addr: "{{ DPF_TOR_SONIC_ADDR | default(lookup('env', 'DPF_TOR_SONI
 dpf_wg_endpoint: "{{ DPF_WG_ENDPOINT | default(lookup('env', 'DPF_WG_ENDPOINT')) }}"
 # Remote prefixes behind the GW, the underlay network of values.local.yaml.
 dpf_remote_prefixes: "{{ (DPF_REMOTE_PREFIXES | default(lookup('env', 'DPF_REMOTE_PREFIXES'))) | split(',') | map('trim') | select | list }}"
-# Host networks behind the DPUs, the admin network of values.local.yaml, routed via sonic-vs.
+# Host networks behind the DPUs, admin and tenant networks of values.local.yaml, routed via sonic-vs.
 dpf_fabric_prefixes: "{{ (DPF_FABRIC_PREFIXES | default(lookup('env', 'DPF_FABRIC_PREFIXES'))) | split(',') | map('trim') | select | list }}"
+# The tenant ones among them, sonic-vs routes those into its EVPN tenant VRF.
+dpf_tenant_prefixes: "{{ (DPF_TENANT_PREFIXES | default(lookup('env', 'DPF_TENANT_PREFIXES'))) | split(',') | map('trim') | select | list }}"
 # GW address on the remote BMC LAN, CIDR form. It is the underlay gateway and the relay giaddr.
 dpf_gw_lan_addr: "{{ REMOTE_GW_LAN_ADDR | default(lookup('env', 'REMOTE_GW_LAN_ADDR')) }}"
 dpf_gw_lan_iface: "{{ REMOTE_GW_LAN_IF | default(lookup('env', 'REMOTE_GW_LAN_IF')) }}"

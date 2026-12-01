@@ -92,10 +92,17 @@
               {% for p in dpf_fabric_prefixes %}
               ip route replace {{ p }} via {{ dpf_tor_sonic_addr }} dev brtor
               {% endfor %}
+              # Hosts and tenants behind the DPUs reach the internet through the worker uplink.
+              up="$(ip -4 route show default | awk '{print $5; exit}')"
+              {% for p in dpf_fabric_prefixes %}
+              m="POSTROUTING -s {{ p }} -o $up -j MASQUERADE"
+              iptables -t nat -C $m 2>/dev/null || iptables -t nat -A $m
+              {% endfor %}
               for d in -i -o; do
                 iptables -C FORWARD $d brtor -j ACCEPT 2>/dev/null || iptables -I FORWARD $d brtor -j ACCEPT
-                # The DPU ports are narrower than the lab LAN, so TCP is clamped to fit them.
-                m="FORWARD $d brtor -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {{ dpf_port_mtu | int - 40 }}"
+                # The DPU ports are narrower than the lab LAN, so TCP is clamped to fit them
+                # with the VXLAN header tenant traffic carries there.
+                m="FORWARD $d brtor -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {{ dpf_port_mtu | int - 90 }}"
                 iptables -t mangle -C $m 2>/dev/null || iptables -t mangle -A $m
               done
           notify: Restart lab-dpf-ports

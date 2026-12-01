@@ -32,9 +32,20 @@
 #@   s = insert_after(s, "dhcp_servers", ["min_dpu_functioning_links = " + str(d.min_dpu_functioning_links)])
 #@   s = set_key(s, "route_servers", "[" + quoted(d.route_servers) + "]")
 #@   s = set_key(s, "enable_route_servers", "true" if d.route_servers else "false")
+#@   t = d.tenant
+#@   ours = [p for p in d.site_fabric_prefixes if p] + ([t.prefix] if t.prefix else [])
 #@   fabric = get_list(s, "site_fabric_prefixes")
-#@   s = set_key(s, "site_fabric_prefixes", "[" + quoted(fabric + [p for p in d.site_fabric_prefixes if p not in fabric]) + "]")
+#@   s = set_key(s, "site_fabric_prefixes", "[" + quoted(fabric + [p for p in ours if p not in fabric]) + "]")
 #@   extra = []
+#@   if t.prefix:
+#@     #! Blackholes only for the DPU host prefixes, tenants still reach the provisioning net.
+#@     s = insert_after(s, "site_fabric_prefixes", ["site_fabric_null_routes = [" + quoted(ours) + "]"])
+#@     extra.extend(["", "[vpcs." + t.vpc_name + "]", 'organization_id = "' + t.organization_id + '"',
+#@       'network_virtualization_type = "fnn"', 'routing_profile_type = "' + t.routing_profile + '"'])
+#@     if t.vni:
+#@       extra.append("vni = " + str(t.vni))
+#@     end
+#@   end
 #@   for n in d.networks:
 #@     extra.extend(network(n.name, n.type, n.prefix, n.gateway, n.mtu, n.reserve_first))
 #@   end

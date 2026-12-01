@@ -6,7 +6,8 @@
 # from dpf-net.yaml, so Ethernet0, Ethernet4 and on face the remote DPU ports. BGP
 # unnumbered on every DPU port, remote-as external, IPv4 and EVPN. The next port is the
 # uplink on brtor, the DPUs get a default route and the provisioning network sits behind
-# the worker. Run after dpf-net.yaml.
+# the worker. Tenant prefixes live in an EVPN VRF on its own L3VNI, that VRF trades
+# type-5 routes with the DPUs and reaches the uplink by leaking. Run after dpf-net.yaml.
 #
 #   source lab/dpf.env
 #   ansible-playbook -i lab/ansible/inventory.yml lab/ansible/sonic.yaml
@@ -23,6 +24,10 @@
     sonic_disk: /var/lib/libvirt/images/sonic-tor.qcow2
     sonic_vcpus: "{{ SONIC_VCPUS | default(4) }}"
     sonic_memory_mb: "{{ SONIC_MEMORY_MB | default(4096) }}"
+    # The data plane copies every frame between ports in userspace, virtio keeps that cheap.
+    sonic_nic_model: "{{ SONIC_NIC_MODEL | default('virtio') }}"
+    # Those copies forward partial checksums and GSO frames as is, so virtio hands over full frames.
+    sonic_nic_driver: "{{ \"<driver><host csum='off' gso='off' tso4='off' tso6='off' ecn='off' ufo='off'/><guest csum='off' tso4='off' tso6='off' ecn='off' ufo='off'/></driver>\" if sonic_nic_model == 'virtio' else '' }}"
     # Own NAT network for the SONiC mgmt port, the default one is the provisioning macvtap.
     sonic_mgmt_net: sonic-mgmt
     sonic_mgmt_mac: "52:54:00:5c:00:01"
@@ -36,6 +41,14 @@
     sonic_ports: "{{ range(0, (dpf_dpu_ports | length) * 4, 4) | map('string') | map('regex_replace', '^', 'Ethernet') | list }}"
     sonic_uplink: "Ethernet{{ (dpf_dpu_ports | length) * 4 }}"
     sonic_recreate: "{{ SONIC_RECREATE | default(false) | bool }}"
+    # Tenant VRF gateway. The route targets are the ones of the NICo INTERNAL routing profile,
+    # tenants tag their routes with the import one and take the default from the export one.
+    sonic_evpn_vrf: Vrf-tenant
+    # The L3VNI of the tenant VPC (dpf.tenant.vni), routes from DPUs on another one stay inactive.
+    sonic_evpn_vni: "{{ SONIC_EVPN_VNI | default(23) }}"
+    sonic_evpn_vlan: "{{ SONIC_EVPN_VLAN | default(4000) }}"
+    sonic_evpn_rt_import: "{{ SONIC_EVPN_RT_IMPORT | default('4266030000:50200') }}"
+    sonic_evpn_rt_export: "{{ SONIC_EVPN_RT_EXPORT | default('4266030000:11') }}"
 
   tasks:
     - name: Assert DPU ports are set
@@ -114,7 +127,7 @@
         executable: /bin/bash
         creates: "{{ sonic_disk }}"
 
-    # e1000 everywhere like the sonic-mgmt KVM testbed, NIC 1 is eth0 and NIC N+2 Ethernet(4N).
+    # NIC 1 is eth0 and NIC N+2 Ethernet(4N), SONIC_NIC_MODEL=e1000 matches the sonic-mgmt testbed.
     - name: Write the sonic-tor domain
       ansible.builtin.copy:
         dest: /etc/libvirt/sonic-tor.xml
@@ -137,18 +150,18 @@
               <interface type='network'>
                 <source network='{{ sonic_mgmt_net }}'/>
                 <mac address='{{ sonic_mgmt_mac }}'/>
-                <model type='e1000'/>
+                <model type='{{ sonic_nic_model }}'/>{{ sonic_nic_driver }}
               </interface>
           {% for p in dpf_dpu_ports %}
               <interface type='bridge'>
                 <source bridge='brdpu{{ loop.index0 }}'/>
-                <model type='e1000'/>
+                <model type='{{ sonic_nic_model }}'/>{{ sonic_nic_driver }}
                 <mtu size='{{ dpf_port_mtu }}'/>
               </interface>
           {% endfor %}
               <interface type='bridge'>
                 <source bridge='brtor'/>
-                <model type='e1000'/>
+                <model type='{{ sonic_nic_model }}'/>{{ sonic_nic_driver }}
               </interface>
               <serial type='pty'><target port='0'/></serial>
               <console type='pty'><target type='serial' port='0'/></console>
@@ -197,7 +210,14 @@
           {% endfor %}
               "{{ sonic_uplink }}": {},
               "{{ sonic_uplink }}|{{ dpf_tor_sonic_addr }}/31": {}
-            }
+            },
+            "VXLAN_TUNNEL": {"vtep": {"src_ip": "{{ sonic_router_id }}"}},
+            "VXLAN_EVPN_NVO": {"nvo": {"source_vtep": "vtep"}},
+            "VLAN": {"Vlan{{ sonic_evpn_vlan }}": {"vlanid": "{{ sonic_evpn_vlan }}"}},
+            "VXLAN_TUNNEL_MAP": {"vtep|map_{{ sonic_evpn_vni }}_Vlan{{ sonic_evpn_vlan }}":
+              {"vlan": "Vlan{{ sonic_evpn_vlan }}", "vni": "{{ sonic_evpn_vni }}"}},
+            "VRF": {"{{ sonic_evpn_vrf }}": {"vni": "{{ sonic_evpn_vni }}"}},
+            "VLAN_INTERFACE": {"Vlan{{ sonic_evpn_vlan }}": {"vrf_name": "{{ sonic_evpn_vrf }}"}}
           }
 
     - name: Write the SONiC BGP config
@@ -223,14 +243,46 @@
             neighbor DPU activate
             advertise-all-vni
            exit-address-family
+          !
+          router bgp {{ sonic_asn }} vrf {{ sonic_evpn_vrf }}
+           bgp router-id {{ sonic_router_id }}
+           no bgp ebgp-requires-policy
+           address-family ipv4 unicast
+            redistribute static
+           exit-address-family
+           address-family l2vpn evpn
+            advertise ipv4 unicast
+            route-target import {{ sonic_evpn_rt_import }}
+            route-target export {{ sonic_evpn_rt_export }}
+           exit-address-family
+
+    # The L3VNI binding is a zebra setting, split mode reads it from zebra.conf.
+    - name: Write the SONiC zebra config
+      ansible.builtin.copy:
+        dest: /etc/libvirt/sonic-tor-zebra.conf
+        mode: "0644"
+        content: |
+          vrf {{ sonic_evpn_vrf }}
+           vni {{ sonic_evpn_vni }}
+          exit-vrf
 
     # HBN takes only a default from the underlay, eth0 keeps the kernel default for mgmt.
+    # The two halves beat that default, so fabric traffic leaves through the worker. The
+    # tenant VRF and the default one leak to each other, its default becomes a type-5 route.
     - name: Write the SONiC static routes
       ansible.builtin.copy:
         dest: /etc/libvirt/sonic-tor-staticd.conf
         mode: "0644"
         content: |
           ip route {{ dpf_provisioning_subnet }} {{ dpf_tor_worker_addr }}
+          ip route 0.0.0.0/1 {{ dpf_tor_worker_addr }}
+          ip route 128.0.0.0/1 {{ dpf_tor_worker_addr }}
+          {% for p in dpf_tenant_prefixes %}
+          ip route {{ p }} {{ sonic_evpn_vrf }} nexthop-vrf {{ sonic_evpn_vrf }}
+          {% endfor %}
+          vrf {{ sonic_evpn_vrf }}
+           ip route 0.0.0.0/0 {{ dpf_tor_worker_addr }} nexthop-vrf default
+          exit-vrf
 
     # sonic-vs forwards by reading ethN, GRO there merges TCP bursts into frames above the
     # port MTU that are then dropped. The image has no ethtool, so this uses the ioctl.
@@ -268,14 +320,14 @@
           WantedBy=multi-user.target
 
     # The stock image is a T1 with /31 peers on every port, drop those first. In split
-    # mode FRR boots from /etc/sonic/frr/{bgpd,staticd}.conf, so ours replace those whole.
+    # mode FRR boots from /etc/sonic/frr/{bgpd,staticd,zebra}.conf, so ours replace those whole.
     - name: Apply the SONiC config
       ansible.builtin.shell: |
         set -euo pipefail
         o="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
         export SSHPASS='{{ sonic_password }}'
         sshpass -e scp $o /etc/libvirt/sonic-tor.json /etc/libvirt/sonic-tor-bgpd.conf \
-          /etc/libvirt/sonic-tor-staticd.conf /etc/libvirt/sonic-tor-gro-off \
+          /etc/libvirt/sonic-tor-staticd.conf /etc/libvirt/sonic-tor-zebra.conf /etc/libvirt/sonic-tor-gro-off \
           /etc/libvirt/sonic-tor-gro-off.service {{ sonic_user }}@{{ sonic_mgmt_ip }}:/tmp/
         sshpass -e ssh $o {{ sonic_user }}@{{ sonic_mgmt_ip }} '
           set -e
@@ -287,11 +339,17 @@
           sudo config save -y
           sudo install -m 0644 /tmp/sonic-tor-bgpd.conf /etc/sonic/frr/bgpd.conf
           sudo install -m 0644 /tmp/sonic-tor-staticd.conf /etc/sonic/frr/staticd.conf
+          sudo install -m 0644 /tmp/sonic-tor-zebra.conf /etc/sonic/frr/zebra.conf
           sudo install -m 0755 /tmp/sonic-tor-gro-off /usr/local/sbin/lab-gro-off
           sudo install -m 0644 /tmp/sonic-tor-gro-off.service /etc/systemd/system/lab-gro-off.service
           sudo systemctl daemon-reload
           sudo systemctl enable lab-gro-off
           sudo systemctl restart lab-gro-off
+          # zebra reads the L3VNI VLAN once, so FRR starts after vxlanmgrd bridged the VTEP.
+          for i in $(seq 60); do
+            docker exec swss bridge vlan show 2>/dev/null | grep -qE "^vtep-[^ ]* +{{ sonic_evpn_vlan }} " && break
+            sleep 2
+          done
           sudo systemctl reset-failed bgp || true
           sudo systemctl restart bgp
           for i in $(seq 60); do sudo vtysh -c "show bgp summary" >/dev/null 2>&1 && break; sleep 5; done'
