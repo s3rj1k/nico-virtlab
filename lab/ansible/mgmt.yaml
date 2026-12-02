@@ -17,6 +17,8 @@
     kubeconfig_dest: "{{ KUBECONFIG_DEST | default(lookup('env', 'HOME') ~ '/.kube/config') }}"
     # k0s minor track, the latest matching patch is resolved at run time.
     k0s_major_minor: "1.35"
+    # Exact release, empty resolves the latest patch of the series.
+    k0s_version: "{{ K0S_VERSION | default(lookup('env', 'K0S_VERSION')) }}"
     # API and etcd bind IP, the mgmt primary that Calico can-reach autodetects.
     api_address: "10.42.71.102"
     # API off 9443 so BMO's hostNetwork :9443 webhook can bind later.
@@ -125,9 +127,13 @@
       ansible.builtin.shell:
         cmd: |
           set -o pipefail
-          curl -fsSL "https://api.github.com/repos/k0sproject/k0s/releases" \
-            | jq -r '.[] | select(.tag_name | test("^v{{ k0s_major_minor | replace(".", "\\.") }}\\.[0-9]+\\+k0s\\.[0-9]+$")) | .tag_name' \
-            | head -1
+          re='^v{{ k0s_major_minor | replace(".", "[.]") }}[.][0-9]+[+]k0s[.][0-9]+$'
+          v='{{ k0s_version }}'
+          [ -n "$v" ] || v=$(curl -fsSL "https://api.github.com/repos/k0sproject/k0s/releases" \
+            | jq -r '.[].tag_name' | grep -E "$re" | head -1) || true
+          # The anonymous API is rate limited, a rerun then keeps the installed k0s of the series.
+          [ -n "$v" ] || v=$(/usr/local/bin/k0s version 2>/dev/null | grep -E "$re") || true
+          echo "$v"
         executable: /bin/bash
       register: k0s_release
       changed_when: false
@@ -135,7 +141,7 @@
     - name: Ensure a k0s release was found
       ansible.builtin.assert:
         that: k0s_release.stdout | length > 0
-        fail_msg: "No k0s {{ k0s_major_minor }} release found via the GitHub API."
+        fail_msg: "No k0s {{ k0s_major_minor }} release found via the GitHub API, set K0S_VERSION."
 
     - name: Install the k0s binary {{ k0s_release.stdout }}
       ansible.builtin.get_url:

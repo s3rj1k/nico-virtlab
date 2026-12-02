@@ -36,6 +36,8 @@ Needs passwordless sudo.
   `REGISTRY_PULL_SECRET` set (`registry.env` maps it from `REGISTRY_TOKEN`), `setup.sh`
   creates the pull secrets and 0011 points core workloads at `imagepullsecret`.
 - Inventory IPs default to the heat params; override with `MGMT_IP` / `WORKER_IP`, not `-e`.
+- Step 6 looks up the latest k0s patch on the GitHub API, which rate limits anonymous
+  callers. A rerun then keeps the installed k0s of the series, `K0S_VERSION` pins one.
 - Step 9 wires `lab/scripts/lab.env` into `infra-controller/.local_envrc`, read by `.envrc`
   and `setup.sh`. Only a shell there has the vars.
 - Step 10 re-applies `base` plus the `NICO_LAB_FLAVOR` group (lab.env, default `sushy`) to
@@ -88,6 +90,10 @@ DPU_HOST_BMC_MAC=.. DPU_HOST_SERIAL=.. DPU_HOST_BMC_PASSWORD=.. ../lab/scripts/r
 DPU_HOSTS_FILE=expected-machines.json ../lab/scripts/register-dpu.sh  # or NICo JSON, all entries
 ```
 
+`register-dpu.sh` also seeds the site-wide BMC root and UEFI credentials that site
+exploration needs, from `SITE_BMC_PASSWORD` or the first host. They are one shot, a rerun
+keeps the first seed.
+
 | Piece | Address | Source |
 |---|---|---|
 | WireGuard hub | worker `10.42.71.103:51820`, tunnel `10.42.72.1` | heat `worker_ip`, lab choice |
@@ -105,10 +111,12 @@ and routes the provisioning network to the worker over `brtor`. The worker route
 fabric prefixes back through sonic-vs.
 
 The bridged DPU ports carry MTU 1370 (wg0 1420 minus VXLAN). BGP adapts through the
-TCP MSS, and the worker clamps the MSS of TCP crossing `brtor`, but larger frames from the
-DPU side are dropped on the way.
+TCP MSS, and the worker clamps the MSS of TCP it forwards across `brtor` to leave room for
+the VXLAN header tenant traffic carries, but larger frames from the DPU side are dropped on
+the way. TCP the worker opens itself is not clamped, so reach tenants from mgmt.
 
-sonic-vs forwards in software, reading its e1000 NICs (`eth1` and on) and reinjecting into
+sonic-vs forwards in software, reading its NICs (`eth1` and on, virtio unless
+`SONIC_NIC_MODEL` says otherwise) and reinjecting into
 `EthernetN`. With GRO on there, a TCP burst is merged into one frame above the port MTU and
 dropped, so only lone segments pass. Linux TCP still crawls through, but host UEFI HTTP boot
 stalls at a few percent. `sonic.yaml` installs `lab-gro-off` in the guest (the image has no

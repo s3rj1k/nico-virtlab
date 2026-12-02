@@ -71,3 +71,46 @@ end
 def append(s, lines):
   return s.rstrip("\n") + "\n" + "\n".join(lines) + "\n"
 end
+
+# Give one value of an integer pool its own range off auto assignment, the only kind
+# a fixed request can take.
+def carve_range(s, table, value):
+  out = []
+  inside = False
+  hits = 0
+  for l in s.split("\n"):
+    if l.startswith("["):
+      inside = l.strip() == "[" + table + "]"
+    end
+    if inside and _is_key(l, "ranges"):
+      body = l[l.index("[") + 1:l.rindex("]")]
+      ranges = []
+      for r in [x for x in body.split("}") if "start" in x]:
+        a = int(r.split('start = "')[1].split('"')[0])
+        b = int(r.split('end = "')[1].split('"')[0])
+        if a <= value and value < b:
+          hits += 1
+          if a < value:
+            ranges.append((a, value, True))
+          end
+          ranges.append((value, value + 1, False))
+          if value + 1 < b:
+            ranges.append((value + 1, b, True))
+          end
+        else:
+          ranges.append((a, b, True))
+        end
+      end
+      items = []
+      for r in ranges:
+        items.append('{ start = "' + str(r[0]) + '", end = "' + str(r[1]) + '"' + ("" if r[2] else ", auto_assign = false") + " }")
+      end
+      l = "ranges = [" + ", ".join(items) + "]"
+    end
+    out.append(l)
+  end
+  if hits != 1:
+    assert.fail(str(value) + " is not in a range of [" + table + "]")
+  end
+  return "\n".join(out)
+end

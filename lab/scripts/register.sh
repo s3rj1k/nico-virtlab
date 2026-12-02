@@ -99,10 +99,11 @@ _seed_cred() {
   local out
   if out=$(admin "$@" 2>&1); then return 0; fi
   if printf '%s' "$out" | grep -qE 'already exists|Not support to reset'; then
-    echo "  (already seeded — skipping: $*)"
+    # The args carry the password, so name the credential only.
+    echo "  (already seeded — skipping: $1 $2 $3)"
     return 0
   fi
-  printf '%s\n' "$out" >&2
+  printf '%s\n' "${out//"$BMC_PASSWORD"/<redacted>}" >&2
   return 1
 }
 

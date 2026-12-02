@@ -3,7 +3,7 @@
 #@ load("@ytt:overlay", "overlay")
 #@ load("@ytt:data", "data")
 #@ load("@ytt:assert", "assert")
-#@ load("toml.star", "append", "get_list", "insert_after", "network", "quoted", "set_key")
+#@ load("toml.star", "append", "carve_range", "get_list", "insert_after", "network", "quoted", "set_key")
 
 #@ d = data.values.dpf
 
@@ -44,6 +44,7 @@
 #@       'network_virtualization_type = "fnn"', 'routing_profile_type = "' + t.routing_profile + '"'])
 #@     if t.vni:
 #@       extra.append("vni = " + str(t.vni))
+#@       s = carve_range(s, "pools.vpc-vni", t.vni)
 #@     end
 #@   end
 #@   for n in d.networks:

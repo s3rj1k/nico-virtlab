@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Registers DPU hosts as DPF-managed ExpectedMachines, wiping nothing.
 # One host from env, or every entry of an expected_machines JSON file (NICo format).
+# Seeds the site-wide BMC and UEFI credentials too, from SITE_BMC_PASSWORD or the first host.
 #   DPU_HOST_BMC_MAC=aa:bb:.. DPU_HOST_SERIAL=XYZ DPU_HOST_BMC_PASSWORD=.. lab/scripts/register-dpu.sh
 #   DPU_HOSTS_FILE=expected-machines.json lab/scripts/register-dpu.sh
 set -euo pipefail
@@ -34,10 +35,36 @@ register_one() {
   "$ADMIN" expected-machine add "${args[@]}"
 }
 
+# One shot credentials, a rerun keeps the first seed. Output may carry the password.
+seed() {
+  local out
+  out=$("$ADMIN" "$@" 2>&1) && return 0
+  grep -qE 'already exists|Not support to reset' <<<"$out" && return 0
+  echo "ERROR: seeding $1 $2 failed" >&2
+  return 1
+}
+
+# Site exploration needs the site-wide BMC root and UEFI credentials before any host.
+seed_site() {
+  local pw="${SITE_BMC_PASSWORD:-$1}"
+  [[ -n "$pw" ]] || {
+    echo "ERROR: no password for the site-wide credentials, set SITE_BMC_PASSWORD" >&2
+    exit 1
+  }
+  seed credential add-bmc --kind=site-wide-root --username root --password "$pw"
+  seed credential add-uefi --kind=dpu --password="$pw"
+  seed credential add-uefi --kind=host --password="$pw"
+}
+
 "$ADMIN" set create-machines --enable >/dev/null
 
 if [[ -n "${DPU_HOSTS_FILE:-}" ]]; then
   n="$(jq '.expected_machines | length' "$DPU_HOSTS_FILE")"
+  [[ "$n" =~ ^[1-9][0-9]*$ ]] || {
+    echo "ERROR: no expected_machines in $DPU_HOSTS_FILE" >&2
+    exit 1
+  }
+  seed_site "$(jq -r '.expected_machines[0].bmc_password // empty' "$DPU_HOSTS_FILE")"
   for ((i = 0; i < n; i++)); do
     e="$(jq -c ".expected_machines[$i]" "$DPU_HOSTS_FILE")"
     f() { jq -r "$1 // empty" <<< "$e"; }
@@ -48,6 +75,7 @@ if [[ -n "${DPU_HOSTS_FILE:-}" ]]; then
       "$(jq -c '.interfaces // empty' <<< "$e")"
   done
 else
+  seed_site "${DPU_HOST_BMC_PASSWORD:-}"
   register_one \
     "${DPU_HOST_NAME:-dpuhost1}" \
     "${DPU_HOST_BMC_MAC:?set DPU_HOST_BMC_MAC, the host BMC MAC}" \

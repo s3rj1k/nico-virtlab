@@ -37,7 +37,7 @@ dpf:
     vpc_name: dpf_tenant_vpc
     organization_id: devenv_test_org
     routing_profile: INTERNAL
-    #! L3VNI from the vpc-vni pool, sonic-vs needs the same one (SONIC_EVPN_VNI).
+    #! L3VNI taken out of auto assignment in the vpc-vni pool, sonic-vs needs the same one (SONIC_EVPN_VNI).
     vni: 23
     prefix: ""
   #! Manually built bluefield DPUServices. Empty registry means image_registry.
