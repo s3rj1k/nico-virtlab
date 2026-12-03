@@ -92,9 +92,11 @@ DPU_HOST_BMC_MAC=.. DPU_HOST_SERIAL=.. DPU_HOST_BMC_PASSWORD=.. ../lab/scripts/r
 DPU_HOSTS_FILE=expected-machines.json ../lab/scripts/register-dpu.sh  # or NICo JSON, all entries
 ```
 
-`register-dpu.sh` also seeds the site-wide BMC root and UEFI credentials that site
-exploration needs, from `SITE_BMC_PASSWORD` or the first host. They are one shot, a rerun
-keeps the first seed.
+`register-dpu.sh` also seeds the site-wide BMC root and UEFI credentials, from
+`SITE_BMC_PASSWORD` or a random password, as some BMCs refuse the factory one.
+`SITE_BMC_PASSWORD=factory` reuses the host password. Seeds are one shot, replacing one takes
+`admin-cli.sh credential delete-bmc --kind=site-wide-root` first. Sushy (`register.sh`)
+seeds the sushy password.
 
 | Piece | Address | Source |
 |---|---|---|

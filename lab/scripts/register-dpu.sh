@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Registers DPU hosts as DPF-managed ExpectedMachines, wiping nothing.
 # One host from env, or every entry of an expected_machines JSON file (NICo format).
-# Seeds the site-wide BMC and UEFI credentials too, from SITE_BMC_PASSWORD or the first host.
+# Seeds the site-wide BMC and UEFI credentials too, SITE_BMC_PASSWORD or random.
+# SITE_BMC_PASSWORD=factory reuses the host password.
 #   DPU_HOST_BMC_MAC=aa:bb:.. DPU_HOST_SERIAL=XYZ DPU_HOST_BMC_PASSWORD=.. lab/scripts/register-dpu.sh
 #   DPU_HOSTS_FILE=expected-machines.json lab/scripts/register-dpu.sh
 set -euo pipefail
@@ -44,11 +45,13 @@ seed() {
   return 1
 }
 
-# Site exploration needs the site-wide BMC root and UEFI credentials before any host.
-seed_site() {
-  local pw="${SITE_BMC_PASSWORD:-$1}"
+# Site exploration needs these before any host. NICo sets the root one on every BMC,
+# some refuse access while it is still the factory password.
+seed_site() { # seed_site FACTORY_PASSWORD
+  local pw="${SITE_BMC_PASSWORD:-$(openssl rand -base64 18 | tr '+/' 'xy')}"
+  [[ "$pw" == factory ]] && pw="$1"
   [[ -n "$pw" ]] || {
-    echo "ERROR: no password for the site-wide credentials, set SITE_BMC_PASSWORD" >&2
+    echo "ERROR: no factory password to reuse for the site-wide credentials" >&2
     exit 1
   }
   seed credential add-bmc --kind=site-wide-root --username root --password "$pw"
