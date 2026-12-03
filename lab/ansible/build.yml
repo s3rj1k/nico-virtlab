@@ -153,6 +153,13 @@
         fail_msg: "build.yml supports Debian/Ubuntu amd64 only."
       tags: [always]
 
+    - name: Lab DNS resolvers
+      ansible.builtin.include_tasks:
+        file: tasks/lab-dns.yml
+        apply:
+          tags: [always]
+      tags: [always]
+
     # Both carry ../.. from playbook_dir, so flatten them before they reach a chdir
     # or a message. nico_repo_path is resolved separately from virtlab_root, so
     # overriding it to a NICo checkout kept elsewhere still works.

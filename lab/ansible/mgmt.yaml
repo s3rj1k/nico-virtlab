@@ -90,6 +90,9 @@
         timeout: 600
       when: wait_for_cloud_init | bool
 
+    - name: Lab DNS resolvers
+      ansible.builtin.include_tasks: tasks/lab-dns.yml
+
   handlers:
     - name: Restart dhcp-relay
       ansible.builtin.systemd_service:

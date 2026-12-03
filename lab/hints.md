@@ -36,6 +36,8 @@ Needs passwordless sudo.
   `REGISTRY_PULL_SECRET` set (`registry.env` maps it from `REGISTRY_TOKEN`), `setup.sh`
   creates the pull secrets and 0011 points core workloads at `imagepullsecret`.
 - Inventory IPs default to the heat params; override with `MGMT_IP` / `WORKER_IP`, not `-e`.
+- Steps 5-7 put public resolvers (`1.1.1.1 8.8.8.8`) ahead of the cloud ones, which have
+  lost public names before. `LAB_DNS` picks others, `LAB_DNS=none` keeps the cloud ones.
 - Step 6 looks up the latest k0s patch on the GitHub API, which rate limits anonymous
   callers. A rerun then keeps the installed k0s of the series, `K0S_VERSION` pins one.
 - Step 9 wires `lab/scripts/lab.env` into `infra-controller/.local_envrc`, read by `.envrc`

@@ -1,0 +1,40 @@
+---
+# Copyright 2026 s3rj1k
+# SPDX-License-Identifier: MIT
+
+# Public resolvers ahead of the cloud ones, which have dropped public names before.
+# LAB_DNS picks other servers, none keeps the cloud ones.
+
+- name: Resolve the lab DNS servers
+  ansible.builtin.set_fact:
+    lab_dns: "{{ LAB_DNS | default(lookup('env', 'LAB_DNS')) | default('1.1.1.1 8.8.8.8', true) }}"
+
+- name: Create the systemd-resolved drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/resolved.conf.d
+    state: directory
+    mode: "0755"
+
+- name: Write the lab DNS drop-in
+  ansible.builtin.copy:
+    dest: /etc/systemd/resolved.conf.d/90-lab-dns.conf
+    mode: "0644"
+    content: |
+      [Resolve]
+      DNS={{ lab_dns }}
+  when: lab_dns != "none"
+  register: lab_dns_conf
+
+- name: Remove the lab DNS drop-in
+  ansible.builtin.file:
+    path: /etc/systemd/resolved.conf.d/90-lab-dns.conf
+    state: absent
+  when: lab_dns == "none"
+  register: lab_dns_gone
+
+# Later tasks download right away, so this cannot wait for a handler.
+- name: Restart systemd-resolved
+  ansible.builtin.systemd_service:
+    name: systemd-resolved
+    state: restarted
+  when: lab_dns_conf is changed or lab_dns_gone is changed

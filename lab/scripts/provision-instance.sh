@@ -460,15 +460,32 @@ echo "requesting custom-pxe reboot to run the OS install..."
 admin --cloud-unsafe-op "$CLOUD_UNSAFE_OP" instance reboot \
   --instance "$INSTANCE_ID" --custom-pxe
 
-pxe_ready_boots() { # PXE requests NICo answered for this host at assigned/ready since the request
-  kubectl -n "$NS" logs "$API_DEPLOY" --since-time="$REQUESTED_AT" 2>/dev/null |
-    grep -F "Found existing machine for pxe instructions" | grep -F "machine_id=$MACHINE_ID" |
-    grep -c "machine_state=Assigned/Ready" || true
+ADDRESSES=$(jqa ".instances[] | select(.id == \"$INSTANCE_ID\") | .status.network.interfaces[]?.addresses[]?" instance show | paste -sd, -)
+[[ -n "$ADDRESSES" ]] || {
+  echo "ERROR: instance $INSTANCE_ID has no address to follow its boots by." >&2
+  exit 1
+}
+
+# Follows the host by address in the nico-pxe log, the nico-api one rotates too fast.
+# Prints 1 after the imager fetch, 2 after the next boot request, which boots the new disk.
+pxe_boots() {
+  kubectl -n "$NS" logs -l app.kubernetes.io/name=nico-pxe --tail=-1 --since-time="$REQUESTED_AT" 2>/dev/null |
+    awk -v ips=",$ADDRESSES," '
+      {
+        ip = ""; path = ""
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^remote_ip=/) ip = substr($i, 11)
+          if ($i ~ /^request_path=/) path = substr($i, 14)
+        }
+      }
+      index(ips, "," ip ",") == 0 { next }
+      path ~ /\/qcow-imager\.efi$/ { n = 1; next }
+      n == 1 && path == "/api/v0/pxe/boot" { n = 2 }
+      END { print n + 0 }'
 }
 
 # The state alone cannot tell, the host is assigned/ready before and after, and a DPU
-# host passes through more states first. The first PXE boot at assigned/ready gets the
-# imager, the next one is told to boot the freshly written disk.
+# host passes through more states first.
 wait_boots() { # wait_boots N TIMEOUT
   local want="$1" limit="$2" t state prev=""
   for ((t = 0; t < limit; t += 10)); do
@@ -477,7 +494,7 @@ wait_boots() { # wait_boots N TIMEOUT
       echo "  state: $state"
       prev="$state"
     fi
-    (($(pxe_ready_boots) >= want)) && [[ "$state" == "assigned/ready" ]] && return 0
+    (($(pxe_boots) >= want)) && [[ "$state" == "assigned/ready" ]] && return 0
     sleep 10
   done
   return 1
@@ -486,7 +503,7 @@ wait_boots() { # wait_boots N TIMEOUT
 echo "waiting up to ${LEAVE_TIMEOUT}s for the install boot..."
 [[ "$FLAVOR" == dpf ]] || echo "  (watch the boot live: ssh $(id -un)@${BMC_IP} sudo virsh console ${BMC_REDFISH_ID})"
 wait_boots 1 "$LEAVE_TIMEOUT" || {
-  echo "ERROR: the host did not PXE boot at assigned/ready within ${LEAVE_TIMEOUT}s, the install did not start." >&2
+  echo "ERROR: the host did not fetch the imager within ${LEAVE_TIMEOUT}s, the install did not start." >&2
   echo "Check the pxe log for a qcow-imager fetch:" >&2
   echo "  kubectl -n $NS logs deploy/nico-pxe --since=10m | grep qcow-imager" >&2
   exit 1
@@ -502,7 +519,6 @@ wait_boots 2 "$PROVISION_TIMEOUT" || {
 # Sushy hosts are local VMs, dpf ones have a real BMC console.
 CONSOLE_HINT="ssh $(id -un)@${BMC_IP:-} sudo virsh console ${BMC_REDFISH_ID:-}"
 [[ "$FLAVOR" == dpf ]] && CONSOLE_HINT="the host BMC serial console"
-ADDRESSES=$(jqa ".instances[] | select(.id == \"$INSTANCE_ID\") | .status.network.interfaces[]?.addresses[]?" instance show | paste -sd, -)
 
 cat <<EOF
 
