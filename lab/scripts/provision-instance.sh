@@ -136,6 +136,27 @@ runcmd:
   - [ sh, -c, "date -u +%Y-%m-%dT%H:%M:%SZ > /nico-provisioned-at" ]
 YAML
 )
+# dpf only. The DPU caps the host PF at its DPF switch serviceMTU, unset means 1500,
+# while the tenant segment can hand out more over DHCP. Empty computes it, 0 keeps DHCP.
+INSTANCE_MTU="${INSTANCE_MTU:-}"
+host_pf_mtu() { # lowest serviceMTU of the DPF switches holding a host PF
+  kubectl get dpudeployments -A -o json 2>/dev/null | jq -r '[.items[].spec.serviceChains.switches[]?
+    | select(any(.ports[]?; (.serviceInterface.matchLabels.interface // "") | test("^pf[0-9]+hpf$")))
+    | .serviceMTU // 1500] | min // empty' 2>/dev/null || true
+}
+if [[ "$FLAVOR" == dpf && -z "$INSTANCE_MTU" ]]; then
+  INSTANCE_MTU=$(host_pf_mtu)
+fi
+if [[ "$INSTANCE_MTU" =~ ^[1-9][0-9]+$ ]]; then
+  # Pinned over the DHCP one, the ids are the netplan ones the image ships.
+  DEFAULT_USER_DATA=$(MTU="$INSTANCE_MTU" yq '
+    (["predictable-names", "legacy-names"] | map({"key": ., "value": {"mtu": (strenv(MTU) | to_number),
+      "dhcp4-overrides": {"use-mtu": false}, "dhcp6-overrides": {"use-mtu": false}}}) | from_entries) as $e |
+    .write_files += [{"path": "/etc/netplan/90-lab-mtu.yaml", "permissions": "0600",
+      "content": ({"network": {"version": 2, "ethernets": $e}} | to_yaml)}] |
+    .runcmd += [["netplan", "apply"]]' <<<"$DEFAULT_USER_DATA")
+  echo "instance MTU pinned to ${INSTANCE_MTU}"
+fi
 USER_DATA="${USER_DATA-$DEFAULT_USER_DATA}"
 # Only used when there is no instance yet and one has to be allocated.
 READY_TIMEOUT="${READY_TIMEOUT:-900}"
