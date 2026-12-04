@@ -22,12 +22,16 @@
     sonic_image_url: "{{ SONIC_IMAGE_URL | default(lookup('env', 'SONIC_IMAGE_URL')) | default('https://sonic-build.azurewebsites.net/api/sonic/artifacts?branchName=master&platform=vs&target=target/sonic-vs.img.gz', true) }}"
     sonic_image: /var/lib/libvirt/images/sonic-vs.img
     sonic_disk: /var/lib/libvirt/images/sonic-tor.qcow2
-    sonic_vcpus: "{{ SONIC_VCPUS | default(4) }}"
+    sonic_vcpus: "{{ SONIC_VCPUS | default(8) }}"
     sonic_memory_mb: "{{ SONIC_MEMORY_MB | default(4096) }}"
     # The data plane copies every frame between ports in userspace, virtio keeps that cheap.
     sonic_nic_model: "{{ SONIC_NIC_MODEL | default('virtio') }}"
     # Those copies forward partial checksums and GSO frames as is, so virtio hands over full frames.
     sonic_nic_driver: "{{ \"<driver><host csum='off' gso='off' tso4='off' tso6='off' ecn='off' ufo='off'/><guest csum='off' tso4='off' tso6='off' ecn='off' ufo='off'/></driver>\" if sonic_nic_model == 'virtio' else '' }}"
+    # syncd reads each port through a packet socket sized by rmem_default, 208 KiB drops TCP bursts.
+    sonic_sock_rmem: "{{ SONIC_SOCK_RMEM | default(8388608) }}"
+    # Guest on the last worker cores, emulator threads on the one below, false unpins.
+    sonic_cpu_pin: "{{ SONIC_CPU_PIN | default(true) | bool }}"
     # Own NAT network for the SONiC mgmt port, the default one is the provisioning macvtap.
     sonic_mgmt_net: sonic-mgmt
     sonic_mgmt_mac: "52:54:00:5c:00:01"
@@ -183,6 +187,24 @@
       register: sonic_start
       changed_when: "'started' in sonic_start.stdout"
 
+    # Each port is copied by one guest thread running flat out, own cores keep it steady.
+    - name: Pin sonic-tor to worker cores
+      ansible.builtin.shell: |
+        set -euo pipefail
+        n=$(nproc) v={{ sonic_vcpus }}
+        before=$(virsh vcpupin sonic-tor; virsh vcpupin sonic-tor --config; virsh emulatorpin sonic-tor --config)
+        for i in $(seq 0 $((v - 1))); do
+          if {{ sonic_cpu_pin | lower }} && [ "$n" -gt "$v" ]; then c=$((n - v + i)); else c="0-$((n - 1))"; fi
+          virsh vcpupin sonic-tor "$i" "$c" --live --config >/dev/null
+        done
+        if {{ sonic_cpu_pin | lower }} && [ "$n" -gt "$v" ]; then e=$((n - v - 1)); else e="0-$((n - 1))"; fi
+        virsh emulatorpin sonic-tor "$e" --live --config >/dev/null
+        [ "$before" = "$(virsh vcpupin sonic-tor; virsh vcpupin sonic-tor --config; virsh emulatorpin sonic-tor --config)" ] || echo changed
+      args:
+        executable: /bin/bash
+      register: sonic_pin
+      changed_when: "'changed' in sonic_pin.stdout"
+
     - name: Wait for SONiC SSH
       ansible.builtin.wait_for:
         host: "{{ sonic_mgmt_ip }}"
@@ -284,6 +306,16 @@
            ip route 0.0.0.0/0 {{ dpf_tor_worker_addr }} nexthop-vrf default
           exit-vrf
 
+    # systemd-sysctl applies it at boot, ahead of syncd.
+    - name: Write the SONiC socket buffer sysctls
+      ansible.builtin.copy:
+        dest: /etc/libvirt/sonic-tor-sysctl.conf
+        mode: "0644"
+        content: |
+          net.core.rmem_default = {{ sonic_sock_rmem }}
+          net.core.rmem_max = {{ sonic_sock_rmem | int * 2 }}
+          net.core.wmem_max = {{ sonic_sock_rmem | int * 2 }}
+
     # sonic-vs forwards by reading ethN, GRO there merges TCP bursts into frames above the
     # port MTU that are then dropped. The image has no ethtool, so this uses the ioctl.
     - name: Write the SONiC GRO off helper
@@ -328,9 +360,18 @@
         export SSHPASS='{{ sonic_password }}'
         sshpass -e scp $o /etc/libvirt/sonic-tor.json /etc/libvirt/sonic-tor-bgpd.conf \
           /etc/libvirt/sonic-tor-staticd.conf /etc/libvirt/sonic-tor-zebra.conf /etc/libvirt/sonic-tor-gro-off \
-          /etc/libvirt/sonic-tor-gro-off.service {{ sonic_user }}@{{ sonic_mgmt_ip }}:/tmp/
+          /etc/libvirt/sonic-tor-gro-off.service /etc/libvirt/sonic-tor-sysctl.conf \
+          {{ sonic_user }}@{{ sonic_mgmt_ip }}:/tmp/
         sshpass -e ssh $o {{ sonic_user }}@{{ sonic_mgmt_ip }} '
           set -e
+          # syncd opens its port sockets once, so a new default takes a restart before the config.
+          old=$(sudo sysctl -n net.core.rmem_default)
+          sudo install -m 0644 /tmp/sonic-tor-sysctl.conf /etc/sysctl.d/90-lab-sock-buf.conf
+          sudo sysctl -q -p /etc/sysctl.d/90-lab-sock-buf.conf
+          if [ "$old" != "$(sudo sysctl -n net.core.rmem_default)" ]; then
+            sudo systemctl restart syncd
+            for i in $(seq 60); do docker exec swss true 2>/dev/null && break; sleep 5; done
+          fi
           db="sudo sonic-db-cli CONFIG_DB"
           for k in $($db keys "BGP_NEIGHBOR|*") $($db keys "INTERFACE|*") $($db keys "LOOPBACK_INTERFACE|*"); do
             $db del "$k" >/dev/null
