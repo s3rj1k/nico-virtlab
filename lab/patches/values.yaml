@@ -19,6 +19,9 @@ dpf:
   dhcp_servers: [""]
   #! 0 skips the p0/p1 ToR BGP checks, raise it once sonic-vs peers with the DPUs.
   min_dpu_functioning_links: 0
+  #! Host VFs per DPU PF. Each one is a service chain port, and a VF the host never
+  #! enables leaves DPF sfc-controller failing every reconcile. -1 keeps the chart value.
+  num_of_vfs: 0
   route_servers: [""]
   #! Appended to the base site_fabric_prefixes.
   site_fabric_prefixes: [""]

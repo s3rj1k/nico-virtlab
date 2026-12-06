@@ -37,6 +37,9 @@
 #@   fabric = get_list(s, "site_fabric_prefixes")
 #@   s = set_key(s, "site_fabric_prefixes", "[" + quoted(fabric + [p for p in ours if p not in fabric]) + "]")
 #@   extra = []
+#@   if d.num_of_vfs >= 0:
+#@     extra.extend(["", "[dpu_config]", "num_of_vfs = " + str(d.num_of_vfs)])
+#@   end
 #@   if t.prefix:
 #@     #! Blackholes only for the DPU host prefixes, tenants still reach the provisioning net.
 #@     s = insert_after(s, "site_fabric_prefixes", ["site_fabric_null_routes = [" + quoted(ours) + "]"])
