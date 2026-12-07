@@ -22,6 +22,9 @@ dpf:
   #! Host VFs per DPU PF. Each one is a service chain port, and a VF the host never
   #! enables leaves DPF sfc-controller failing every reconcile. -1 keeps the chart value.
   num_of_vfs: 0
+  #! DPU SFs, each one adds IB and netdev counters to DTS, 30 overruns its 1024 open files.
+  #! NICo needs one per service endpoint (6 here). -1 keeps the chart value.
+  pf_total_sf_reserved: 8
   route_servers: [""]
   #! Appended to the base site_fabric_prefixes.
   site_fabric_prefixes: [""]

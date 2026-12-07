@@ -37,6 +37,12 @@
 #@   fabric = get_list(s, "site_fabric_prefixes")
 #@   s = set_key(s, "site_fabric_prefixes", "[" + quoted(fabric + [p for p in ours if p not in fabric]) + "]")
 #@   extra = []
+#@   if d.pf_total_sf_reserved >= 0:
+#@     if s.count("\n#dpf# enabled = true\n") != 1:
+#@       assert.fail("site config [dpf] enabled line not found once")
+#@     end
+#@     s = insert_after(s, "#dpf# enabled", ["#dpf# pf_total_sf_reserved = " + str(d.pf_total_sf_reserved)])
+#@   end
 #@   if d.num_of_vfs >= 0:
 #@     extra.extend(["", "[dpu_config]", "num_of_vfs = " + str(d.num_of_vfs)])
 #@   end
